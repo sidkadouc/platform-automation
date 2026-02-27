@@ -1,0 +1,250 @@
+# =============================================================================
+# azure-pipeline.yaml – Infra Deployment Pipeline (Gitflow)
+# Gitflow: develop → DEV, release/* → PRE-PROD, main → PROD
+# =============================================================================
+# Each environment gets its own Plan + Apply cycle using per-env variable groups.
+# PR triggers run Plan only; merge triggers run Plan + Apply.
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - develop
+      - release/*
+      - main
+  paths:
+    include:
+      - InfraAsCode/**
+
+pr:
+  branches:
+    include:
+      - develop
+      - release/*
+      - main
+  paths:
+    include:
+      - InfraAsCode/**
+
+# ---------------------------------------------------------------------------
+# Variables – from platform variable groups created at project provisioning
+# ---------------------------------------------------------------------------
+# NOTE: service_connection_name is stored as a flat value in infra-common
+# (e.g. "sc-myproject-contributor"). Do NOT compute it via nested macro
+# expansion — deployment jobs cannot chain-resolve variables for
+# azureSubscription validation at queue time.
+# ---------------------------------------------------------------------------
+variables:
+  - group: infra-common
+  - name: tf_directory
+    value: '$(System.DefaultWorkingDirectory)/InfraAsCode'
+
+# ---------------------------------------------------------------------------
+# Stages
+# ---------------------------------------------------------------------------
+stages:
+
+  # =================================================================
+  #  DEV — triggered by develop branch
+  # =================================================================
+  - stage: Dev_Plan
+    displayName: 'DEV – Validate & Plan'
+    condition: >-
+      or(
+        eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+        and(eq(variables['Build.Reason'], 'PullRequest'),
+            eq(variables['System.PullRequest.TargetBranchName'], 'develop'))
+      )
+    variables:
+      - group: infra-dev
+    jobs:
+      - job: Plan
+        displayName: 'Terraform Init + Plan (DEV)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - template: templates/terraform-init.yaml
+            parameters:
+              workingDirectory: '$(tf_directory)'
+              serviceConnection: '$(service_connection_name)'
+              backendResourceGroup: '$(tf_state_resource_group)'
+              backendStorageAccount: '$(tf_state_storage_account)'
+              backendContainer: '$(tf_state_container)'
+              backendKey: '$(project_name)-dev.tfstate'
+
+          - template: templates/terraform-plan.yaml
+            parameters:
+              workingDirectory: '$(tf_directory)'
+              serviceConnection: '$(service_connection_name)'
+              backendResourceGroup: '$(tf_state_resource_group)'
+              backendStorageAccount: '$(tf_state_storage_account)'
+              backendContainer: '$(tf_state_container)'
+              backendKey: '$(project_name)-dev.tfstate'
+              envName: '-dev'
+
+  - stage: Dev_Apply
+    displayName: 'DEV – Apply'
+    dependsOn: Dev_Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      - group: infra-dev
+    jobs:
+      - deployment: Apply
+        displayName: 'Terraform Apply (DEV)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - template: templates/terraform-apply.yaml
+                  parameters:
+                    workingDirectory: '$(tf_directory)'
+                    serviceConnection: '$(service_connection_name)'
+                    backendResourceGroup: '$(tf_state_resource_group)'
+                    backendStorageAccount: '$(tf_state_storage_account)'
+                    backendContainer: '$(tf_state_container)'
+                    backendKey: '$(project_name)-dev.tfstate'
+                    envName: '-dev'
+
+  # =================================================================
+  #  PRE-PROD — triggered by release/* branches
+  # =================================================================
+  - stage: PreProd_Plan
+    displayName: 'PRE-PROD – Validate & Plan'
+    condition: >-
+      or(
+        startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'),
+        and(eq(variables['Build.Reason'], 'PullRequest'),
+            startsWith(variables['System.PullRequest.TargetBranchName'], 'release/'))
+      )
+    variables:
+      - group: infra-preprod
+    jobs:
+      - job: Plan
+        displayName: 'Terraform Init + Plan (PRE-PROD)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - template: templates/terraform-init.yaml
+            parameters:
+              workingDirectory: '$(tf_directory)'
+              serviceConnection: '$(service_connection_name)'
+              backendResourceGroup: '$(tf_state_resource_group)'
+              backendStorageAccount: '$(tf_state_storage_account)'
+              backendContainer: '$(tf_state_container)'
+              backendKey: '$(project_name)-preprod.tfstate'
+
+          - template: templates/terraform-plan.yaml
+            parameters:
+              workingDirectory: '$(tf_directory)'
+              serviceConnection: '$(service_connection_name)'
+              backendResourceGroup: '$(tf_state_resource_group)'
+              backendStorageAccount: '$(tf_state_storage_account)'
+              backendContainer: '$(tf_state_container)'
+              backendKey: '$(project_name)-preprod.tfstate'
+              envName: '-preprod'
+
+  - stage: PreProd_Apply
+    displayName: 'PRE-PROD – Apply'
+    dependsOn: PreProd_Plan
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      - group: infra-preprod
+    jobs:
+      - deployment: Apply
+        displayName: 'Terraform Apply (PRE-PROD)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'preprod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - template: templates/terraform-apply.yaml
+                  parameters:
+                    workingDirectory: '$(tf_directory)'
+                    serviceConnection: '$(service_connection_name)'
+                    backendResourceGroup: '$(tf_state_resource_group)'
+                    backendStorageAccount: '$(tf_state_storage_account)'
+                    backendContainer: '$(tf_state_container)'
+                    backendKey: '$(project_name)-preprod.tfstate'
+                    envName: '-preprod'
+
+  # =================================================================
+  #  PROD — triggered by main branch
+  # =================================================================
+  - stage: Prod_Plan
+    displayName: 'PROD – Validate & Plan'
+    condition: >-
+      or(
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+        and(eq(variables['Build.Reason'], 'PullRequest'),
+            eq(variables['System.PullRequest.TargetBranchName'], 'main'))
+      )
+    variables:
+      - group: infra-prod
+    jobs:
+      - job: Plan
+        displayName: 'Terraform Init + Plan (PROD)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - template: templates/terraform-init.yaml
+            parameters:
+              workingDirectory: '$(tf_directory)'
+              serviceConnection: '$(service_connection_name)'
+              backendResourceGroup: '$(tf_state_resource_group)'
+              backendStorageAccount: '$(tf_state_storage_account)'
+              backendContainer: '$(tf_state_container)'
+              backendKey: '$(project_name)-prod.tfstate'
+
+          - template: templates/terraform-plan.yaml
+            parameters:
+              workingDirectory: '$(tf_directory)'
+              serviceConnection: '$(service_connection_name)'
+              backendResourceGroup: '$(tf_state_resource_group)'
+              backendStorageAccount: '$(tf_state_storage_account)'
+              backendContainer: '$(tf_state_container)'
+              backendKey: '$(project_name)-prod.tfstate'
+              envName: '-prod'
+
+  - stage: Prod_Apply
+    displayName: 'PROD – Apply'
+    dependsOn: Prod_Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      - group: infra-prod
+    jobs:
+      - deployment: Apply
+        displayName: 'Terraform Apply (PROD)'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - template: templates/terraform-apply.yaml
+                  parameters:
+                    workingDirectory: '$(tf_directory)'
+                    serviceConnection: '$(service_connection_name)'
+                    backendResourceGroup: '$(tf_state_resource_group)'
+                    backendStorageAccount: '$(tf_state_storage_account)'
+                    backendContainer: '$(tf_state_container)'
+                    backendKey: '$(project_name)-prod.tfstate'
+                    envName: '-prod'
+

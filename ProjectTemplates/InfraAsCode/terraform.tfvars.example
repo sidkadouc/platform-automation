@@ -1,0 +1,34 @@
+# =============================================================================
+# Example terraform.tfvars
+# Copy to terraform.tfvars and fill in your values.
+# =============================================================================
+
+subscription_id     = "00000000-0000-0000-0000-000000000000"
+resource_group_name = "rg-myproject-dev"
+location            = "swedencentral"
+project_name        = "myproj01"
+
+# Networking
+vnet_address_space      = "192.168.2.0/23"
+hub_vnet_resource_id    = "/subscriptions/<hub-sub>/resourceGroups/<hub-rg>/providers/Microsoft.Network/virtualNetworks/<hub-vnet>"
+hub_firewall_private_ip = "10.0.0.4"
+
+# Feature toggles
+deploy_ai_foundry     = true
+deploy_container_apps = false
+deploy_cosmos_db      = false
+deploy_search_service = false
+deploy_bastion        = false
+
+# AI Model
+ai_model_name     = "gpt-4.1"
+ai_model_version  = "2025-04-14"
+ai_model_capacity = 1
+
+# Tags
+tags = {
+  Environment = "dev"
+  Project     = "myproj01"
+  CostCenter  = "CC-12345"
+  ManagedBy   = "Terraform"
+}

@@ -1,0 +1,243 @@
+# =============================================================================
+# provision-project.yaml
+# Main orchestration pipeline – triggered by Jira or manual run
+#
+# This pipeline provisions everything needed for a new AI project:
+#   1. Entra ID (AAD) groups
+#   2. Azure infra (RG, VNet, RBAC, tags)
+#   3. Azure DevOps project (repos, pipelines, service connections)
+#   4. Jira ticket update
+# =============================================================================
+
+trigger: none   # Only triggered manually or via Jira webhook/REST API
+
+parameters:
+  # --- Project identity ---
+  - name: project_name
+    displayName: 'Project Name (short, lowercase, e.g. payai01)'
+    type: string
+
+  - name: team_name
+    displayName: 'Team Display Name (e.g. Payments AI Team)'
+    type: string
+
+  - name: environment
+    displayName: 'Environment'
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - staging
+      - prod
+
+  # --- Azure ---
+  - name: location
+    displayName: 'Azure Region'
+    type: string
+    default: 'swedencentral'
+
+  - name: subscription_id
+    displayName: 'Target Azure Subscription ID'
+    type: string
+
+  - name: vnet_address_space
+    displayName: 'Spoke VNet CIDR (must not overlap with hub)'
+    type: string
+    default: '192.168.2.0/23'
+
+  - name: hub_vnet_resource_id
+    displayName: 'Hub VNet Resource ID (for peering)'
+    type: string
+    default: ''
+
+  - name: hub_firewall_private_ip
+    displayName: 'Hub Firewall Private IP'
+    type: string
+    default: '10.0.0.4'
+
+  # --- Feature toggles ---
+  - name: deploy_ai_foundry
+    displayName: 'Deploy AI Foundry'
+    type: boolean
+    default: true
+
+  - name: deploy_container_apps
+    displayName: 'Deploy Container Apps'
+    type: boolean
+    default: false
+
+  - name: deploy_cosmos_db
+    displayName: 'Deploy Cosmos DB'
+    type: boolean
+    default: false
+
+  - name: deploy_search_service
+    displayName: 'Deploy AI Search'
+    type: boolean
+    default: false
+
+  # --- Team ---
+  - name: team_owners
+    displayName: 'Team Owners (comma-separated UPNs)'
+    type: string
+
+  - name: team_members
+    displayName: 'Team Members (comma-separated UPNs)'
+    type: string
+    default: ''
+
+  # --- Jira ---
+  - name: jira_ticket_id
+    displayName: 'Jira Ticket ID (e.g. INFRA-1234)'
+    type: string
+    default: ''
+
+# ---------------------------------------------------------------------------
+# Variables
+# ---------------------------------------------------------------------------
+variables:
+  - group: platform-config                                # tf_state_*, hub_*, default_location, subscription_id, templates_*
+  - group: jira-secrets                                   # jira_base_url, jira_api_token, jira_user_email
+  - name: ado_org_url
+    value: '$(System.CollectionUri)'
+  - name: service_connection
+    value: 'sc-platform-owner'                            # Owner on subscription
+  - name: resource_group_name
+    value: 'rg-${{ parameters.project_name }}-${{ parameters.environment }}'
+  - name: tf_state_key
+    value: 'platform/${{ parameters.project_name }}-${{ parameters.environment }}.tfstate'
+
+# ---------------------------------------------------------------------------
+# Stages
+# ---------------------------------------------------------------------------
+stages:
+
+  # ==========================================================================
+  # STAGE 1: Create Entra ID (AAD) Security Groups
+  # ==========================================================================
+  - stage: CreateAADGroups
+    displayName: '1 - Create Entra ID Groups'
+    jobs:
+      - job: CreateGroups
+        displayName: 'Provision AAD Groups'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - template: templates/create-aad-groups.yaml
+            parameters:
+              projectName: '${{ parameters.project_name }}'
+              teamName: '${{ parameters.team_name }}'
+              environment: '${{ parameters.environment }}'
+              teamOwners: '${{ parameters.team_owners }}'
+              teamMembers: '${{ parameters.team_members }}'
+              serviceConnection: '$(service_connection)'
+
+  # ==========================================================================
+  # STAGE 2: Deploy Azure Infrastructure (RG + VNet + RBAC)
+  # ==========================================================================
+  - stage: DeployInfra
+    displayName: '2 - Deploy Azure Infrastructure'
+    dependsOn: CreateAADGroups
+    jobs:
+      - job: TerraformDeploy
+        displayName: 'Terraform Plan + Apply'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - template: templates/deploy-infra.yaml
+            parameters:
+              serviceConnection: '$(service_connection)'
+              projectName: '${{ parameters.project_name }}'
+              environment: '${{ parameters.environment }}'
+              location: '${{ parameters.location }}'
+              subscriptionId: '${{ parameters.subscription_id }}'
+              resourceGroupName: '$(resource_group_name)'
+              vnetAddressSpace: '${{ parameters.vnet_address_space }}'
+              hubVnetResourceId: '${{ parameters.hub_vnet_resource_id }}'
+              hubFirewallPrivateIp: '${{ parameters.hub_firewall_private_ip }}'
+              teamOwners: '${{ parameters.team_owners }}'
+              teamMembers: '${{ parameters.team_members }}'
+              tfBackendResourceGroup: '$(tf_state_resource_group)'
+              tfBackendStorageAccount: '$(tf_state_storage_account)'
+              tfBackendContainer: '$(tf_state_container)'
+              tfBackendKey: '$(tf_state_key)'
+
+  # ==========================================================================
+  # STAGE 3: Create Azure DevOps Project + Repos + Pipelines + SC
+  # ==========================================================================
+  - stage: CreateADOProject
+    displayName: '3 - Create ADO Project'
+    dependsOn: DeployInfra
+    variables:
+      tf_vnet_name: $[stageDependencies.DeployInfra.TerraformDeploy.outputs['tfApply.tf_vnet_name']]
+      tf_vnet_id: $[stageDependencies.DeployInfra.TerraformDeploy.outputs['tfApply.tf_vnet_id']]
+      tf_rg_id: $[stageDependencies.DeployInfra.TerraformDeploy.outputs['tfApply.tf_rg_id']]
+      tf_pe_subnet_id: $[stageDependencies.DeployInfra.TerraformDeploy.outputs['tfApply.tf_pe_subnet_id']]
+      tf_agent_subnet_id: $[stageDependencies.DeployInfra.TerraformDeploy.outputs['tfApply.tf_agent_subnet_id']]
+      tf_aca_subnet_id: $[stageDependencies.DeployInfra.TerraformDeploy.outputs['tfApply.tf_aca_subnet_id']]
+    jobs:
+      - job: ProvisionADO
+        displayName: 'Create Project & Repos'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - template: templates/create-ado-project.yaml
+            parameters:
+              projectName: '${{ parameters.project_name }}'
+              teamName: '${{ parameters.team_name }}'
+              environment: '${{ parameters.environment }}'
+              serviceConnection: '$(service_connection)'
+              subscriptionId: '${{ parameters.subscription_id }}'
+              resourceGroupName: '$(resource_group_name)'
+              adoOrgUrl: '$(ado_org_url)'
+              templatesProject: '$(templates_project)'
+              templatesRepo: '$(templates_repo)'
+              # Terraform outputs (resolved at runtime from Stage 2)
+              vnetName: '$(tf_vnet_name)'
+              vnetId: '$(tf_vnet_id)'
+              rgId: '$(tf_rg_id)'
+              peSubnetId: '$(tf_pe_subnet_id)'
+              agentSubnetId: '$(tf_agent_subnet_id)'
+              acaSubnetId: '$(tf_aca_subnet_id)'
+              # Platform config pass-through
+              location: '${{ parameters.location }}'
+              tfStateStorageAccount: '$(tf_state_storage_account)'
+              tfStateContainer: '$(tf_state_container)'
+              tfStateResourceGroup: '$(tf_state_resource_group)'
+              jiraTicketId: '${{ parameters.jira_ticket_id }}'
+
+  # ==========================================================================
+  # STAGE 4: Update Jira Ticket
+  # ==========================================================================
+  - stage: UpdateJira
+    displayName: '4 - Update Jira Ticket'
+    dependsOn: CreateADOProject
+    condition: and(succeeded(), ne('${{ parameters.jira_ticket_id }}', ''))
+    jobs:
+      - job: UpdateTicket
+        displayName: 'Post Results to Jira'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+
+          - task: PowerShell@2
+            displayName: 'Update Jira Ticket'
+            inputs:
+              filePath: 'scripts/Update-JiraTicket.ps1'
+              arguments: >-
+                -JiraTicketId "${{ parameters.jira_ticket_id }}"
+                -ProjectName "${{ parameters.project_name }}"
+                -ResourceGroupName "$(resource_group_name)"
+                -AdoProjectUrl "$(ado_org_url)${{ parameters.project_name }}"
+                -Environment "${{ parameters.environment }}"
+            env:
+              JIRA_BASE_URL: $(jira_base_url)
+              JIRA_API_TOKEN: $(jira_api_token)
+              JIRA_USER_EMAIL: $(jira_user_email)

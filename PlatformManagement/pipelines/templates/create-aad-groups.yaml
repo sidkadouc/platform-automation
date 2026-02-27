@@ -1,0 +1,115 @@
+# =============================================================================
+# create-aad-groups.yaml
+# Creates Entra ID (AAD) security groups for the project team
+# =============================================================================
+
+parameters:
+  - name: projectName
+    type: string
+  - name: teamName
+    type: string
+  - name: environment
+    type: string
+  - name: teamOwners
+    type: string
+  - name: teamMembers
+    type: string
+    default: ''
+  - name: serviceConnection
+    type: string
+
+steps:
+  - task: AzureCLI@2
+    displayName: 'Create Entra ID Security Groups'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: 'pscore'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        $ErrorActionPreference = 'Stop'
+
+        $projectName = "${{ parameters.projectName }}"
+        $teamName    = "${{ parameters.teamName }}"
+        $env         = "${{ parameters.environment }}"
+
+        # Group naming convention
+        $ownersGroupName  = "sg-$projectName-$env-owners"
+        $membersGroupName = "sg-$projectName-$env-members"
+        $readersGroupName = "sg-$projectName-$env-readers"
+
+        Write-Host "=== Creating Entra ID groups for project: $projectName ($env) ==="
+
+        # --- Create Owners group ---
+        $existing = az ad group list --filter "displayName eq '$ownersGroupName'" --query "[0].id" -o tsv
+        if ($existing) {
+          Write-Host "[i] Owners group already exists: $ownersGroupName ($existing)"
+        } else {
+          $ownersGroup = az ad group create `
+            --display-name $ownersGroupName `
+            --mail-nickname $ownersGroupName `
+            --description "Owners of $teamName ($env)" `
+            --query id -o tsv
+          Write-Host "[+] Created owners group: $ownersGroupName ($ownersGroup)"
+        }
+
+        # --- Create Members group ---
+        $existing = az ad group list --filter "displayName eq '$membersGroupName'" --query "[0].id" -o tsv
+        if ($existing) {
+          Write-Host "[i] Members group already exists: $membersGroupName ($existing)"
+        } else {
+          $membersGroup = az ad group create `
+            --display-name $membersGroupName `
+            --mail-nickname $membersGroupName `
+            --description "Members of $teamName ($env)" `
+            --query id -o tsv
+          Write-Host "[+] Created members group: $membersGroupName ($membersGroup)"
+        }
+
+        # --- Create Readers group ---
+        $existing = az ad group list --filter "displayName eq '$readersGroupName'" --query "[0].id" -o tsv
+        if ($existing) {
+          Write-Host "[i] Readers group already exists: $readersGroupName ($existing)"
+        } else {
+          $readersGroup = az ad group create `
+            --display-name $readersGroupName `
+            --mail-nickname $readersGroupName `
+            --description "Readers of $teamName ($env)" `
+            --query id -o tsv
+          Write-Host "[+] Created readers group: $readersGroupName ($readersGroup)"
+        }
+
+        # --- Add team owners to the owners group ---
+        $owners = "${{ parameters.teamOwners }}" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        $ownersGroupId = az ad group list --filter "displayName eq '$ownersGroupName'" --query "[0].id" -o tsv
+
+        foreach ($upn in $owners) {
+          Write-Host "  Adding owner: $upn"
+          try {
+            $userId = az ad user show --id $upn --query id -o tsv
+            az ad group member add --group $ownersGroupId --member-id $userId 2>$null
+            Write-Host "  [+] Added $upn to $ownersGroupName"
+          } catch {
+            Write-Host "  [!] Could not add $upn (may already be a member)"
+          }
+        }
+
+        # --- Add team members to the members group ---
+        $members = "${{ parameters.teamMembers }}" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        $membersGroupId = az ad group list --filter "displayName eq '$membersGroupName'" --query "[0].id" -o tsv
+
+        foreach ($upn in $members) {
+          Write-Host "  Adding member: $upn"
+          try {
+            $userId = az ad user show --id $upn --query id -o tsv
+            az ad group member add --group $membersGroupId --member-id $userId 2>$null
+            Write-Host "  [+] Added $upn to $membersGroupName"
+          } catch {
+            Write-Host "  [!] Could not add $upn (may already be a member)"
+          }
+        }
+
+        # Export group IDs for downstream stages
+        Write-Host "##vso[task.setvariable variable=aad_owners_group_id;isOutput=true]$ownersGroupId"
+        Write-Host "##vso[task.setvariable variable=aad_members_group_id;isOutput=true]$membersGroupId"
+
+        Write-Host "=== Entra ID groups ready ==="

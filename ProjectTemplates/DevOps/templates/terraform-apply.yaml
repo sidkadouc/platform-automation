@@ -1,0 +1,66 @@
+# =============================================================================
+# terraform-apply.yaml
+# Reusable template: Terraform apply from saved plan
+# =============================================================================
+
+parameters:
+  - name: workingDirectory
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: backendResourceGroup
+    type: string
+  - name: backendStorageAccount
+    type: string
+  - name: backendContainer
+    type: string
+    default: 'tfstate'
+  - name: backendKey
+    type: string
+  - name: envName
+    type: string
+    default: ''
+
+steps:
+  - task: TerraformInstaller@1
+    displayName: 'Install Terraform'
+    inputs:
+      terraformVersion: 'latest'
+
+  - task: DownloadPipelineArtifact@2
+    displayName: 'Download Plan Artifact'
+    inputs:
+      artifactName: 'terraform-plan${{ parameters.envName }}'
+      targetPath: '${{ parameters.workingDirectory }}'
+
+  - task: AzureCLI@2
+    displayName: 'Terraform Init + Apply'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      workingDirectory: '${{ parameters.workingDirectory }}'
+      addSpnToEnvironment: true
+      inlineScript: |
+        set -euo pipefail
+
+        export ARM_CLIENT_ID=$servicePrincipalId
+        export ARM_TENANT_ID=$tenantId
+        export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+        export ARM_USE_OIDC=true
+        export ARM_OIDC_TOKEN=$idToken
+
+        terraform init \
+          -backend-config="resource_group_name=${{ parameters.backendResourceGroup }}" \
+          -backend-config="storage_account_name=${{ parameters.backendStorageAccount }}" \
+          -backend-config="container_name=${{ parameters.backendContainer }}" \
+          -backend-config="key=${{ parameters.backendKey }}" \
+          -backend-config="use_azuread_auth=true"
+
+        # Bridge pipeline variables (from variable groups) to Terraform
+        export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+        export TF_VAR_resource_group_name="$(resource_group_name)"
+        export TF_VAR_project_name="$(project_name)"
+        export TF_VAR_location="$(location)"
+
+        terraform apply -auto-approve -input=false tfplan

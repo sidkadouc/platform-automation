@@ -1,0 +1,152 @@
+# =============================================================================
+# deploy-infra.yaml
+# Deploys Azure infrastructure: Resource Group, VNet (spoke), RBAC, Tags
+# Uses Terraform with the platform service connection (Owner role)
+# =============================================================================
+
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: projectName
+    type: string
+  - name: environment
+    type: string
+  - name: location
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: resourceGroupName
+    type: string
+  - name: vnetAddressSpace
+    type: string
+  - name: hubVnetResourceId
+    type: string
+    default: ''
+  - name: hubFirewallPrivateIp
+    type: string
+    default: '10.0.0.4'
+  - name: teamOwners
+    type: string
+  - name: teamMembers
+    type: string
+    default: ''
+  - name: tfBackendResourceGroup
+    type: string
+  - name: tfBackendStorageAccount
+    type: string
+  - name: tfBackendContainer
+    type: string
+  - name: tfBackendKey
+    type: string
+
+steps:
+  - task: TerraformInstaller@1
+    displayName: 'Install Terraform'
+    inputs:
+      terraformVersion: 'latest'
+
+  - task: AzureCLI@2
+    displayName: 'Ensure TF State Storage Exists'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+
+        # Ensure the RG for TF state exists (use a platform-level RG)
+        az group create \
+          --name "${{ parameters.tfBackendResourceGroup }}" \
+          --location "${{ parameters.location }}" \
+          --tags ManagedBy=PlatformManagement Purpose=TerraformState \
+          --only-show-errors 2>/dev/null || true
+
+        # Ensure storage account exists
+        EXISTING=$(az storage account show \
+          --name "${{ parameters.tfBackendStorageAccount }}" \
+          --resource-group "${{ parameters.tfBackendResourceGroup }}" \
+          --query name -o tsv 2>/dev/null || echo "")
+
+        if [ -z "$EXISTING" ]; then
+          echo "Creating TF state storage account..."
+          az storage account create \
+            --name "${{ parameters.tfBackendStorageAccount }}" \
+            --resource-group "${{ parameters.tfBackendResourceGroup }}" \
+            --location "${{ parameters.location }}" \
+            --sku Standard_LRS \
+            --kind StorageV2 \
+            --min-tls-version TLS1_2 \
+            --allow-blob-public-access false \
+            --only-show-errors
+        fi
+
+        # Ensure container exists
+        az storage container create \
+          --name "${{ parameters.tfBackendContainer }}" \
+          --account-name "${{ parameters.tfBackendStorageAccount }}" \
+          --auth-mode login \
+          --only-show-errors 2>/dev/null || true
+
+        echo "[+] TF state backend ready"
+
+  - task: AzureCLI@2
+    name: tfApply
+    displayName: 'Terraform Init + Plan + Apply'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+      addSpnToEnvironment: true
+      inlineScript: |
+        set -euo pipefail
+
+        export ARM_CLIENT_ID=$servicePrincipalId
+        export ARM_CLIENT_SECRET=$servicePrincipalKey
+        export ARM_TENANT_ID=$tenantId
+        export ARM_SUBSCRIPTION_ID="${{ parameters.subscriptionId }}"
+
+        echo "=== Terraform Init ==="
+        terraform init \
+          -backend-config="resource_group_name=${{ parameters.tfBackendResourceGroup }}" \
+          -backend-config="storage_account_name=${{ parameters.tfBackendStorageAccount }}" \
+          -backend-config="container_name=${{ parameters.tfBackendContainer }}" \
+          -backend-config="key=${{ parameters.tfBackendKey }}" \
+          -backend-config="use_azuread_auth=true"
+
+        echo "=== Terraform Plan ==="
+        terraform plan \
+          -var="subscription_id=${{ parameters.subscriptionId }}" \
+          -var="project_name=${{ parameters.projectName }}" \
+          -var="environment=${{ parameters.environment }}" \
+          -var="location=${{ parameters.location }}" \
+          -var="resource_group_name=${{ parameters.resourceGroupName }}" \
+          -var="vnet_address_space=${{ parameters.vnetAddressSpace }}" \
+          -var="hub_vnet_resource_id=${{ parameters.hubVnetResourceId }}" \
+          -var="hub_firewall_private_ip=${{ parameters.hubFirewallPrivateIp }}" \
+          -var="team_owners=${{ parameters.teamOwners }}" \
+          -var="team_members=${{ parameters.teamMembers }}" \
+          -out=tfplan \
+          -input=false
+
+        echo "=== Terraform Apply ==="
+        terraform apply -auto-approve -input=false tfplan
+
+        echo "=== Capturing Terraform Outputs ==="
+        TF_VNET_NAME=$(terraform output -raw vnet_name)
+        TF_VNET_ID=$(terraform output -raw vnet_id)
+        TF_RG_NAME=$(terraform output -raw resource_group_name)
+        TF_RG_ID=$(terraform output -raw resource_group_id)
+        TF_PE_SUBNET=$(terraform output -raw pe_subnet_id)
+        TF_AGENT_SUBNET=$(terraform output -raw agent_subnet_id)
+        TF_ACA_SUBNET=$(terraform output -raw aca_subnet_id)
+
+        echo "##vso[task.setvariable variable=tf_vnet_name;isOutput=true]$TF_VNET_NAME"
+        echo "##vso[task.setvariable variable=tf_vnet_id;isOutput=true]$TF_VNET_ID"
+        echo "##vso[task.setvariable variable=tf_rg_name;isOutput=true]$TF_RG_NAME"
+        echo "##vso[task.setvariable variable=tf_rg_id;isOutput=true]$TF_RG_ID"
+        echo "##vso[task.setvariable variable=tf_pe_subnet_id;isOutput=true]$TF_PE_SUBNET"
+        echo "##vso[task.setvariable variable=tf_agent_subnet_id;isOutput=true]$TF_AGENT_SUBNET"
+        echo "##vso[task.setvariable variable=tf_aca_subnet_id;isOutput=true]$TF_ACA_SUBNET"
+
+        echo "=== Infrastructure deployed ==="

@@ -1,0 +1,167 @@
+# =============================================================================
+# CI/CD Pipeline – CodeStarter Application
+# Gitflow: develop → DEV, release/* → PRE-PROD, main → PROD
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - develop
+      - release/*
+      - main
+  paths:
+    exclude:
+      - README.md
+      - docs/**
+
+pr:
+  branches:
+    include:
+      - develop
+      - release/*
+      - main
+
+variables:
+  - group: infra-common
+  - name: pythonVersion
+    value: '3.12'
+
+stages:
+  # =================================================================
+  #  BUILD & TEST — runs on all branches and PRs
+  # =================================================================
+  - stage: Build
+    displayName: 'Build & Test'
+    jobs:
+      - job: BuildTest
+        displayName: 'Python Build & Test'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt
+              pip install pytest flake8
+            displayName: 'Install dependencies'
+
+          - script: |
+              flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+            displayName: 'Lint with flake8'
+
+          - script: |
+              pytest tests/ --junitxml=junit-results.xml || true
+            displayName: 'Run tests'
+
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'junit-results.xml'
+            condition: always()
+
+  # =================================================================
+  #  DOCKER BUILD — on merge only (not PR)
+  # =================================================================
+  - stage: DockerBuild
+    displayName: 'Docker Build & Push'
+    dependsOn: Build
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: Docker
+        displayName: 'Build & Push Image'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Docker image'
+            inputs:
+              command: 'build'
+              Dockerfile: 'Dockerfile'
+              tags: |
+                $(Build.BuildId)
+                latest
+              # Uncomment when ACR is provisioned:
+              # containerRegistry: 'sc-$(project_name)-acr'
+              # repository: '$(project_name)/app'
+
+  # =================================================================
+  #  DEPLOY DEV — on develop merge
+  # =================================================================
+  - stage: Deploy_Dev
+    displayName: 'Deploy to DEV'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: infra-dev
+    jobs:
+      - deployment: DeployDev
+        displayName: 'Deploy to DEV environment'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    echo "=== Deploying to DEV ==="
+                    echo "Resource Group: $(resource_group_name)"
+                    echo "Subscription:   $(subscription_id)"
+                    echo "VNet:           $(vnet_name)"
+                    # TODO: Add deployment steps (e.g., az containerapp update)
+                  displayName: 'Deploy application'
+
+  # =================================================================
+  #  DEPLOY PRE-PROD — on release/* merge
+  # =================================================================
+  - stage: Deploy_PreProd
+    displayName: 'Deploy to PRE-PROD'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+    variables:
+      - group: infra-preprod
+    jobs:
+      - deployment: DeployPreProd
+        displayName: 'Deploy to PRE-PROD environment'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'preprod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    echo "=== Deploying to PRE-PROD ==="
+                    echo "Resource Group: $(resource_group_name)"
+                    echo "Subscription:   $(subscription_id)"
+                    # TODO: Add deployment steps
+                  displayName: 'Deploy application'
+
+  # =================================================================
+  #  DEPLOY PROD — on main merge (with environment approval gate)
+  # =================================================================
+  - stage: Deploy_Prod
+    displayName: 'Deploy to PROD'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: infra-prod
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Deploy to PROD environment'
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    echo "=== Deploying to PROD ==="
+                    echo "Resource Group: $(resource_group_name)"
+                    echo "Subscription:   $(subscription_id)"
+                    # TODO: Add deployment steps
+                  displayName: 'Deploy application'

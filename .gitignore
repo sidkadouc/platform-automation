@@ -1,0 +1,37 @@
+# =============================================================================
+# Platform Automation – .gitignore
+# =============================================================================
+
+# ── Local / secret configuration (never commit real values) ──
+Setup-Platform/config.local.ps1
+
+# ── Terraform ──
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform/
+.terraform.lock.hcl
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.tfvars
+!terraform.tfvars.example
+
+# ── IDE / Editor ──
+.vscode/
+.idea/
+*.swp
+*.suo
+*.user
+*.sln.docstates
+
+# ── OS ──
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ── Build / Artifacts ──
+*.zip
+*.tar.gz

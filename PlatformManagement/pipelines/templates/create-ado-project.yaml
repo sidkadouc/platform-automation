@@ -1,0 +1,695 @@
+# =============================================================================
+# create-ado-project.yaml
+# Creates a new Azure DevOps project with repos, pipelines, and service connections
+# =============================================================================
+
+parameters:
+  - name: projectName
+    type: string
+  - name: teamName
+    type: string
+  - name: environment
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: resourceGroupName
+    type: string
+  - name: adoOrgUrl
+    type: string
+  - name: templatesProject
+    type: string
+  - name: templatesRepo
+    type: string
+  # Terraform outputs
+  - name: vnetName
+    type: string
+    default: ''
+  - name: vnetId
+    type: string
+    default: ''
+  - name: rgId
+    type: string
+    default: ''
+  - name: peSubnetId
+    type: string
+    default: ''
+  - name: agentSubnetId
+    type: string
+    default: ''
+  - name: acaSubnetId
+    type: string
+    default: ''
+  # Platform config
+  - name: location
+    type: string
+    default: 'swedencentral'
+  - name: tfStateStorageAccount
+    type: string
+    default: ''
+  - name: tfStateContainer
+    type: string
+    default: 'tfstate'
+  - name: tfStateResourceGroup
+    type: string
+    default: ''
+  - name: jiraTicketId
+    type: string
+    default: ''
+
+steps:
+  # --- Step 1: Create ADO Project ---
+  - task: PowerShell@2
+    displayName: 'Create ADO Project'
+    inputs:
+      filePath: 'scripts/New-AdoProject.ps1'
+      arguments: >-
+        -OrgUrl "${{ parameters.adoOrgUrl }}"
+        -ProjectName "${{ parameters.projectName }}"
+        -Description "AI Landing Zone project for ${{ parameters.teamName }} (${{ parameters.environment }})"
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 1b: Configure Project Settings ---
+  - task: PowerShell@2
+    displayName: 'Configure Project Pipeline Settings'
+    inputs:
+      targetType: 'inline'
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $orgUrl      = "${{ parameters.adoOrgUrl }}"
+        $projectName = "${{ parameters.projectName }}"
+
+        $header = @{
+          Authorization  = "Bearer $env:AZURE_DEVOPS_EXT_PAT"
+          'Content-Type' = 'application/json'
+        }
+
+        # Disable enforceJobAuthScope and enforceReferencedRepoScopedToken
+        # so that pipelines can check out repos within the same project.
+        $settingsUrl = "${orgUrl}${projectName}/_apis/build/generalsettings?api-version=7.1"
+        $settingsBody = @{
+          enforceJobAuthScope                = $false
+          enforceReferencedRepoScopedToken   = $false
+        } | ConvertTo-Json
+
+        Invoke-RestMethod -Uri $settingsUrl -Method Patch -Headers $header -Body $settingsBody | Out-Null
+        Write-Host "[+] Disabled enforceJobAuthScope & enforceReferencedRepoScopedToken"
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 2: Create Repos from templates ---
+  - task: PowerShell@2
+    displayName: 'Initialize Repos from Templates'
+    inputs:
+      targetType: 'inline'
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $orgUrl       = "${{ parameters.adoOrgUrl }}"
+        $projectName  = "${{ parameters.projectName }}"
+        $templatesOrg = "${{ parameters.adoOrgUrl }}"
+        $templatesProj = "${{ parameters.templatesProject }}"
+        $templatesRepo = "${{ parameters.templatesRepo }}"
+
+        Write-Host "=== Setting up repos for $projectName ==="
+
+        # Configure git
+        git config --global user.email "platform-automation@ingenico.com"
+        git config --global user.name "Platform Automation"
+        git config --global init.defaultBranch main
+
+        # Set up git auth via extraheader (System.AccessToken)
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$env:AZURE_DEVOPS_EXT_PAT"))
+        git config --global http.extraheader "Authorization: Basic $b64"
+
+        $header = @{ Authorization = "Bearer $env:AZURE_DEVOPS_EXT_PAT" }
+
+        # The default repo has the same name as the project – rename it to "Infra"
+        $reposUrl = "${orgUrl}${projectName}/_apis/git/repositories?api-version=7.1"
+        $repos = (Invoke-RestMethod -Uri $reposUrl -Headers $header).value
+        $defaultRepo = $repos | Where-Object { $_.name -eq $projectName }
+
+        if ($defaultRepo) {
+          $renameUrl = "${orgUrl}${projectName}/_apis/git/repositories/$($defaultRepo.id)?api-version=7.1"
+          $body = @{ name = "Infra" } | ConvertTo-Json
+          Invoke-RestMethod -Uri $renameUrl -Method Patch -Headers $header -Body $body -ContentType "application/json"
+          Write-Host "[+] Renamed default repo to 'Infra'"
+        }
+
+        # Check if Infra repo already has commits (idempotent re-run)
+        $infraRepo = (Invoke-RestMethod -Uri $reposUrl -Headers $header).value | Where-Object { $_.name -eq "Infra" }
+        $infraAlreadyInit = $false
+        if ($infraRepo) {
+          $infraRefsUrl = "${orgUrl}${projectName}/_apis/git/repositories/$($infraRepo.id)/refs?filter=heads/main&api-version=7.1"
+          try {
+            $infraRefs = (Invoke-RestMethod -Uri $infraRefsUrl -Headers $header).value
+            if ($infraRefs -and $infraRefs.Count -gt 0) {
+              $infraAlreadyInit = $true
+            }
+          } catch {
+            Write-Host "[i] Could not check Infra refs — will attempt push"
+          }
+        }
+
+        if ($infraAlreadyInit) {
+          Write-Host "[i] Infra repo already initialized — skipping template push"
+        } else {
+          # Clone template repo and push to Infra
+          $templateCloneUrl = "${templatesOrg}${templatesProj}/_git/${templatesRepo}"
+          $tmpRoot = if ($env:TEMP) { $env:TEMP } elseif ($env:TMPDIR) { $env:TMPDIR } else { '/tmp' }
+          $tempDir = Join-Path $tmpRoot "template-clone-$(Get-Random)"
+
+          git clone --depth 1 $templateCloneUrl $tempDir 2>&1
+          Push-Location $tempDir
+
+          # Remove template git history and reinit
+          Remove-Item -Recurse -Force .git
+          git init
+          git add -A
+          git commit -m "Initial commit from AI Landing Zone template"
+
+          # Push to the new Infra repo
+          $infraCloneUrl = "${orgUrl}${projectName}/_git/Infra"
+          git remote add origin $infraCloneUrl
+          git push -u origin main --force 2>&1
+
+          Pop-Location
+          Remove-Item -Recurse -Force $tempDir
+
+          Write-Host "[+] Infra repo initialized from template"
+        }
+
+        # Create a "CodeStarter" repo (empty, for application code)
+        $existingRepos = (Invoke-RestMethod -Uri $reposUrl -Headers $header).value
+        $codeStarterExists = $existingRepos | Where-Object { $_.name -eq "CodeStarter" }
+
+        if ($codeStarterExists) {
+          Write-Host "[i] CodeStarter repo already exists"
+        } else {
+          $createRepoUrl = "${orgUrl}${projectName}/_apis/git/repositories?api-version=7.1"
+          $body = @{
+            name = "CodeStarter"
+          } | ConvertTo-Json
+          Invoke-RestMethod -Uri $createRepoUrl -Method Post -Headers $header -Body $body -ContentType "application/json" | Out-Null
+          Write-Host "[+] Created CodeStarter repo"
+        }
+
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 3: Create Service Connection (Contributor on RG) ---
+  - task: AzureCLI@2
+    displayName: 'Create Service Connection'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: 'pscore'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        $tenantId = az account show --query tenantId -o tsv
+        $subName  = az account show --subscription "${{ parameters.subscriptionId }}" --query name -o tsv
+
+        & "$(Build.SourcesDirectory)/scripts/New-ServiceConnection.ps1" `
+          -OrgUrl "${{ parameters.adoOrgUrl }}" `
+          -ProjectName "${{ parameters.projectName }}" `
+          -SubscriptionId "${{ parameters.subscriptionId }}" `
+          -ResourceGroupName "${{ parameters.resourceGroupName }}" `
+          -ServiceConnectionName "sc-${{ parameters.projectName }}-contributor" `
+          -TenantId $tenantId `
+          -SubscriptionName $subName `
+          -TfStateStorageAccount "${{ parameters.tfStateStorageAccount }}" `
+          -TfStateResourceGroup "${{ parameters.tfStateResourceGroup }}"
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 4: Initialize CodeStarter from Template ---
+  - task: PowerShell@2
+    displayName: 'Initialize CodeStarter from Template'
+    inputs:
+      targetType: 'inline'
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $orgUrl        = "${{ parameters.adoOrgUrl }}"
+        $projectName   = "${{ parameters.projectName }}"
+        $templatesOrg  = "${{ parameters.adoOrgUrl }}"
+        $templatesProj = "${{ parameters.templatesProject }}"
+        $templatesRepo = "${{ parameters.templatesRepo }}"
+
+        $header = @{ Authorization = "Bearer $env:AZURE_DEVOPS_EXT_PAT" }
+
+        # Check if CodeStarter already has commits
+        $refsUrl = "${orgUrl}${projectName}/_apis/git/repositories/CodeStarter/refs?filter=heads/main&api-version=7.1"
+        try {
+          $refs = (Invoke-RestMethod -Uri $refsUrl -Headers $header).value
+          if ($refs -and $refs.Count -gt 0) {
+            Write-Host "[i] CodeStarter already initialized — skipping"
+            return
+          }
+        } catch {
+          Write-Host "[i] CodeStarter refs not found — will initialize"
+        }
+
+        # Set up git auth
+        git config --global user.email "platform-automation@ingenico.com"
+        git config --global user.name "Platform Automation"
+        git config --global init.defaultBranch main
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$env:AZURE_DEVOPS_EXT_PAT"))
+        git config --global http.extraheader "Authorization: Basic $b64"
+
+        # Clone template repo
+        $templateCloneUrl = "${templatesOrg}${templatesProj}/_git/${templatesRepo}"
+        $tmpRoot = if ($env:TEMP) { $env:TEMP } elseif ($env:TMPDIR) { $env:TMPDIR } else { '/tmp' }
+        $tempDir = Join-Path $tmpRoot "codestarter-template-$(Get-Random)"
+        git clone --depth 1 $templateCloneUrl $tempDir 2>&1
+
+        # Copy CodeStarterTemplate to a clean directory
+        $codeStarterDir = Join-Path $tmpRoot "codestarter-init-$(Get-Random)"
+        New-Item -ItemType Directory -Path $codeStarterDir -Force | Out-Null
+
+        $sourceDir = Join-Path $tempDir "CodeStarterTemplate"
+        if (Test-Path $sourceDir) {
+          Copy-Item -Path "$sourceDir/*" -Destination $codeStarterDir -Recurse -Force
+          # Copy hidden files (.gitignore etc.)
+          Get-ChildItem -Path $sourceDir -Filter ".*" -Force | Copy-Item -Destination $codeStarterDir -Force
+        } else {
+          Write-Host "[!] CodeStarterTemplate/ not found — creating minimal scaffold"
+          "# CodeStarter`n`nApplication code repository for $projectName." | Out-File -FilePath "$codeStarterDir/README.md" -Encoding utf8
+        }
+
+        # Init and push to CodeStarter repo
+        Push-Location $codeStarterDir
+        git init
+        git add -A
+        git commit -m "Initial commit from CodeStarter template"
+        $codeStarterUrl = "${orgUrl}${projectName}/_git/CodeStarter"
+        git remote add origin $codeStarterUrl
+        git push -u origin main --force 2>&1
+        Pop-Location
+
+        Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $codeStarterDir -ErrorAction SilentlyContinue
+
+        Write-Host "[+] CodeStarter repo initialized from template"
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 5: Create Variable Groups ---
+  - task: AzureCLI@2
+    displayName: 'Create Variable Groups'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: 'pscore'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        $ErrorActionPreference = 'Stop'
+
+        $orgUrl        = "${{ parameters.adoOrgUrl }}"
+        $projectName   = "${{ parameters.projectName }}"
+        $envName       = "${{ parameters.environment }}"
+        $subId         = "${{ parameters.subscriptionId }}"
+        $rgName        = "${{ parameters.resourceGroupName }}"
+        $location      = "${{ parameters.location }}"
+        $tfStorageAcc  = "${{ parameters.tfStateStorageAccount }}"
+        $tfContainer   = "${{ parameters.tfStateContainer }}"
+        $tfRg          = "${{ parameters.tfStateResourceGroup }}"
+        $jiraTicket    = "${{ parameters.jiraTicketId }}"
+        $vnetName      = "${{ parameters.vnetName }}"
+        $vnetId        = "${{ parameters.vnetId }}"
+        $rgId          = "${{ parameters.rgId }}"
+        $peSubnetId    = "${{ parameters.peSubnetId }}"
+        $agentSubnetId = "${{ parameters.agentSubnetId }}"
+        $acaSubnetId   = "${{ parameters.acaSubnetId }}"
+
+        # Resolve subscription name
+        $subName = az account show --subscription $subId --query name -o tsv
+
+        $header = @{
+          Authorization  = "Bearer $env:AZURE_DEVOPS_EXT_PAT"
+          'Content-Type' = 'application/json'
+        }
+
+        # Look up project ID
+        $projUrl = "${orgUrl}_apis/projects/${projectName}?api-version=7.1"
+        $projectId = (Invoke-RestMethod -Uri $projUrl -Headers $header).id
+
+        $vgUrl = "${orgUrl}${projectName}/_apis/distributedtask/variablegroups?api-version=7.1"
+
+        function New-VariableGroup {
+          param([string]$Name, [hashtable]$Variables)
+
+          # Check if already exists
+          $existingUrl = "${orgUrl}${projectName}/_apis/distributedtask/variablegroups?groupName=${Name}&api-version=7.1"
+          $existing = (Invoke-RestMethod -Uri $existingUrl -Headers $header).value | Where-Object { $_.name -eq $Name }
+          if ($existing) {
+            Write-Host "[i] Variable group '$Name' already exists — updating"
+            $updateUrl = "${orgUrl}${projectName}/_apis/distributedtask/variablegroups/$($existing.id)?api-version=7.1"
+            $body = @{
+              name      = $Name
+              type      = "Vsts"
+              variables = @{}
+            }
+            foreach ($key in $Variables.Keys) {
+              $body.variables[$key] = @{ value = $Variables[$key] }
+            }
+            Invoke-RestMethod -Uri $updateUrl -Method Put -Headers $header -Body ($body | ConvertTo-Json -Depth 5) | Out-Null
+            return
+          }
+
+          $body = @{
+            name                           = $Name
+            type                           = "Vsts"
+            variableGroupProjectReferences = @(
+              @{
+                projectReference = @{ id = $projectId; name = $projectName }
+                name             = $Name
+              }
+            )
+            variables = @{}
+          }
+          foreach ($key in $Variables.Keys) {
+            $body.variables[$key] = @{ value = $Variables[$key] }
+          }
+          Invoke-RestMethod -Uri $vgUrl -Method Post -Headers $header -Body ($body | ConvertTo-Json -Depth 5) | Out-Null
+          Write-Host "[+] Created variable group: $Name"
+        }
+
+        # --- infra-common: shared across all environments ---
+        New-VariableGroup -Name "infra-common" -Variables @{
+          project_name             = $projectName
+          location                 = $location
+          tf_state_storage_account = $tfStorageAcc
+          tf_state_container       = $tfContainer
+          tf_state_resource_group  = $tfRg
+          jira_ticket_id           = $jiraTicket
+          service_connection_name  = "sc-${projectName}-contributor"
+        }
+
+        # --- infra-{env}: current environment with real values ---
+        New-VariableGroup -Name "infra-${envName}" -Variables @{
+          subscription_id     = $subId
+          subscription_name   = $subName
+          resource_group_name = $rgName
+          vnet_name           = $vnetName
+          vnet_id             = $vnetId
+          resource_group_id   = $rgId
+          pe_subnet_id        = $peSubnetId
+          agent_subnet_id     = $agentSubnetId
+          aca_subnet_id       = $acaSubnetId
+        }
+
+        # --- placeholder groups for other environments ---
+        $envList = @('dev', 'preprod', 'prod')
+        foreach ($e in $envList) {
+          if ($e -ne $envName) {
+            New-VariableGroup -Name "infra-${e}" -Variables @{
+              subscription_id     = "<to-be-configured>"
+              subscription_name   = "<to-be-configured>"
+              resource_group_name = "rg-${projectName}-${e}"
+              vnet_name           = "vnet-${projectName}-${e}"
+              vnet_id             = "<to-be-configured>"
+              resource_group_id   = "<to-be-configured>"
+              pe_subnet_id        = "<to-be-configured>"
+              agent_subnet_id     = "<to-be-configured>"
+              aca_subnet_id       = "<to-be-configured>"
+            }
+          }
+        }
+
+        Write-Host "[+] All variable groups created"
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 6: Create Pipelines (Infra + CI/CD) ---
+  - task: PowerShell@2
+    displayName: 'Create Pipelines'
+    inputs:
+      targetType: 'inline'
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $orgUrl      = "${{ parameters.adoOrgUrl }}"
+        $projectName = "${{ parameters.projectName }}"
+
+        $header = @{
+          Authorization  = "Bearer $env:AZURE_DEVOPS_EXT_PAT"
+          'Content-Type' = 'application/json'
+        }
+
+        # Get repo IDs
+        $reposUrl = "${orgUrl}${projectName}/_apis/git/repositories?api-version=7.1"
+        $repos = (Invoke-RestMethod -Uri $reposUrl -Headers $header).value
+        $infraRepoId       = ($repos | Where-Object { $_.name -eq "Infra" }).id
+        $codeStarterRepoId = ($repos | Where-Object { $_.name -eq "CodeStarter" }).id
+
+        function New-Pipeline {
+          param([string]$Name, [string]$RepoId, [string]$YamlPath, [string]$Folder)
+
+          $listUrl  = "${orgUrl}${projectName}/_apis/pipelines?api-version=7.1"
+          $existing = (Invoke-RestMethod -Uri $listUrl -Headers $header).value | Where-Object { $_.name -eq $Name }
+          if ($existing) {
+            Write-Host "[i] Pipeline '$Name' already exists (id: $($existing.id))"
+            return $existing.id
+          }
+
+          $body = @{
+            name          = $Name
+            folder        = $Folder
+            configuration = @{
+              type       = "yaml"
+              path       = $YamlPath
+              repository = @{
+                id   = $RepoId
+                type = "azureReposGit"
+              }
+            }
+          } | ConvertTo-Json -Depth 5
+
+          $pipeline = Invoke-RestMethod -Uri "${orgUrl}${projectName}/_apis/pipelines?api-version=7.1" -Method Post -Headers $header -Body $body
+          Write-Host "[+] Created pipeline: $Name (id: $($pipeline.id))"
+          return $pipeline.id
+        }
+
+        # Create Infra pipeline (from Infra repo)
+        $infraPipelineId = New-Pipeline -Name "Infra-Deploy" -RepoId $infraRepoId `
+          -YamlPath "/DevOps/azure-pipeline.yaml" -Folder "\"
+
+        # Create CI/CD pipeline (from CodeStarter repo)
+        $cicdPipelineId = New-Pipeline -Name "CI-CD" -RepoId $codeStarterRepoId `
+          -YamlPath "/azure-pipelines.yaml" -Folder "\"
+
+        # Grant pipelines access to all variable groups
+        $vgListUrl = "${orgUrl}${projectName}/_apis/distributedtask/variablegroups?api-version=7.1"
+        $allVgs = (Invoke-RestMethod -Uri $vgListUrl -Headers $header).value
+
+        foreach ($vg in $allVgs) {
+          $authUrl = "${orgUrl}${projectName}/_apis/pipelines/pipelinePermissions/variablegroup/$($vg.id)?api-version=7.1-preview.1"
+          $authBody = @{
+            allPipelines = @{ authorized = $true }
+          } | ConvertTo-Json -Depth 3
+          try {
+            Invoke-RestMethod -Uri $authUrl -Method Patch -Headers $header -Body $authBody | Out-Null
+            Write-Host "  [+] Authorized all pipelines for VG: $($vg.name)"
+          } catch {
+            Write-Host "  [!] Could not authorize VG $($vg.name): $($_.Exception.Message)"
+          }
+        }
+
+        # Grant pipelines access to all service connections (includeFailed catches ghost SCs)
+        $scListUrl = "${orgUrl}${projectName}/_apis/serviceendpoint/endpoints?includeFailed=true&api-version=7.1"
+        $allScs = (Invoke-RestMethod -Uri $scListUrl -Headers $header).value
+
+        foreach ($sc in $allScs) {
+          $scAuthUrl = "${orgUrl}${projectName}/_apis/pipelines/pipelinePermissions/endpoint/$($sc.id)?api-version=7.1-preview.1"
+          $scAuthBody = @{
+            allPipelines = @{ authorized = $true }
+          } | ConvertTo-Json -Depth 3
+          try {
+            Invoke-RestMethod -Uri $scAuthUrl -Method Patch -Headers $header -Body $scAuthBody | Out-Null
+            Write-Host "  [+] Authorized all pipelines for SC: $($sc.name)"
+          } catch {
+            Write-Host "  [!] Could not authorize SC $($sc.name): $($_.Exception.Message)"
+          }
+        }
+
+        Write-Host "[+] Pipelines created and authorized"
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+
+  # --- Step 7: Set up Gitflow Branches & Policies ---
+  - task: PowerShell@2
+    displayName: 'Set up Gitflow Branches & Policies'
+    inputs:
+      targetType: 'inline'
+      pwsh: true
+      script: |
+        $ErrorActionPreference = 'Stop'
+
+        $orgUrl      = "${{ parameters.adoOrgUrl }}"
+        $projectName = "${{ parameters.projectName }}"
+
+        $header = @{
+          Authorization  = "Bearer $env:AZURE_DEVOPS_EXT_PAT"
+          'Content-Type' = 'application/json'
+        }
+
+        # Discover policy type IDs dynamically (new projects may take a moment)
+        $policyTypesUrl = "${orgUrl}${projectName}/_apis/policy/types?api-version=7.1"
+        $minReviewersTypeId = $null
+        $buildPolicyTypeId  = $null
+        for ($retry = 0; $retry -lt 6; $retry++) {
+          try {
+            $policyTypes = (Invoke-RestMethod -Uri $policyTypesUrl -Headers $header).value
+            $minReviewersTypeId = ($policyTypes | Where-Object { $_.displayName -like "*Minimum number of reviewers*" }).id
+            $buildPolicyTypeId  = ($policyTypes | Where-Object { $_.displayName -like "*Build*" }).id
+            if ($minReviewersTypeId) { break }
+          } catch { }
+          Write-Host "[i] Policy types not yet available, retrying in 10s... ($($retry+1)/6)"
+          Start-Sleep -Seconds 10
+        }
+        if (-not $minReviewersTypeId) {
+          Write-Host "##vso[task.logissue type=warning]Could not discover policy types -- skipping branch policies"
+        } else {
+          Write-Host "[+] Discovered policy types: minReviewers=$minReviewersTypeId, build=$buildPolicyTypeId"
+        }
+
+        # Get repos
+        $reposUrl = "${orgUrl}${projectName}/_apis/git/repositories?api-version=7.1"
+        $repos = (Invoke-RestMethod -Uri $reposUrl -Headers $header).value
+
+        # Get pipelines (for build validation)
+        $pipelinesUrl = "${orgUrl}${projectName}/_apis/pipelines?api-version=7.1"
+        $pipelines = (Invoke-RestMethod -Uri $pipelinesUrl -Headers $header).value
+        $infraPipeline = $pipelines | Where-Object { $_.name -eq "Infra-Deploy" }
+        $cicdPipeline  = $pipelines | Where-Object { $_.name -eq "CI-CD" }
+
+        $policyUrl = "${orgUrl}${projectName}/_apis/policy/configurations?api-version=7.1"
+
+        foreach ($repo in $repos) {
+          $repoId   = $repo.id
+          $repoName = $repo.name
+          Write-Host "=== Gitflow setup for: $repoName ==="
+
+          # Get main branch SHA
+          $mainRef = (Invoke-RestMethod -Uri "${orgUrl}${projectName}/_apis/git/repositories/${repoId}/refs?filter=heads/main&api-version=7.1" -Headers $header).value |
+            Where-Object { $_.name -eq "refs/heads/main" }
+
+          if (-not $mainRef) {
+            Write-Host "[!] No main branch in $repoName — skipping"
+            continue
+          }
+
+          # Create develop branch
+          $developRef = (Invoke-RestMethod -Uri "${orgUrl}${projectName}/_apis/git/repositories/${repoId}/refs?filter=heads/develop&api-version=7.1" -Headers $header).value
+          if ($developRef -and $developRef.Count -gt 0) {
+            Write-Host "[i] develop branch already exists in $repoName"
+          } else {
+            $createRefUrl = "${orgUrl}${projectName}/_apis/git/repositories/${repoId}/refs?api-version=7.1"
+            $refBody = ConvertTo-Json -InputObject @(
+              @{
+                name        = "refs/heads/develop"
+                newObjectId = $mainRef.objectId
+                oldObjectId = "0000000000000000000000000000000000000000"
+              }
+            )
+            Invoke-RestMethod -Uri $createRefUrl -Method Post -Headers $header -Body $refBody | Out-Null
+            Write-Host "[+] Created develop branch in $repoName"
+          }
+
+          # Set default branch to develop (gitflow: devs work on feature->develop)
+          $repoUpdateUrl = "${orgUrl}${projectName}/_apis/git/repositories/${repoId}?api-version=7.1"
+          Invoke-RestMethod -Uri $repoUpdateUrl -Method Patch -Headers $header `
+            -Body (@{ defaultBranch = "refs/heads/develop" } | ConvertTo-Json) | Out-Null
+          Write-Host "[+] Default branch set to develop in $repoName"
+
+          # --- Branch Policies ---
+          if (-not $minReviewersTypeId) {
+            Write-Host "[!] Skipping branch policies for $repoName (policy types unavailable)"
+            continue
+          }
+          $existingPolicies = (Invoke-RestMethod -Uri $policyUrl -Headers $header).value
+
+          foreach ($branch in @("refs/heads/main", "refs/heads/develop")) {
+            $branchShort = $branch -replace "refs/heads/", ""
+
+            # Min reviewers policy
+            $existMinReview = $existingPolicies | Where-Object {
+              $_.type.id -eq $minReviewersTypeId -and
+              ($_.settings.scope | Where-Object { $_.refName -eq $branch -and $_.repositoryId -eq $repoId })
+            }
+            if (-not $existMinReview) {
+              $body = @{
+                isEnabled  = $true
+                isBlocking = $true
+                type       = @{ id = $minReviewersTypeId }
+                settings   = @{
+                  minimumApproverCount = 1
+                  creatorVoteCounts    = $false
+                  allowDownvotes       = $false
+                  resetOnSourcePush    = $true
+                  scope = @(
+                    @{
+                      refName      = $branch
+                      matchKind    = "Exact"
+                      repositoryId = $repoId
+                    }
+                  )
+                }
+              } | ConvertTo-Json -Depth 5
+              Invoke-RestMethod -Uri $policyUrl -Method Post -Headers $header -Body $body | Out-Null
+              Write-Host "[+] Min 1 reviewer policy on $branchShort in $repoName"
+            } else {
+              Write-Host "[i] Min reviewers on $branchShort already exists in $repoName"
+            }
+          }
+
+          # Build validation policy
+          $buildPipelineForRepo = if ($repoName -eq "Infra") { $infraPipeline } elseif ($repoName -eq "CodeStarter") { $cicdPipeline } else { $null }
+
+          if ($buildPipelineForRepo) {
+            foreach ($branch in @("refs/heads/main", "refs/heads/develop")) {
+              $branchShort = $branch -replace "refs/heads/", ""
+              $existBuild = $existingPolicies | Where-Object {
+                $_.type.id -eq $buildPolicyTypeId -and
+                $_.settings.buildDefinitionId -eq $buildPipelineForRepo.id -and
+                ($_.settings.scope | Where-Object { $_.refName -eq $branch -and $_.repositoryId -eq $repoId })
+              }
+              if (-not $existBuild) {
+                $displayName = if ($repoName -eq "Infra") { "Infra – Validate & Plan" } else { "CI/CD – Build & Test" }
+                $body = @{
+                  isEnabled  = $true
+                  isBlocking = $true
+                  type       = @{ id = $buildPolicyTypeId }
+                  settings   = @{
+                    buildDefinitionId       = $buildPipelineForRepo.id
+                    queueOnSourceUpdateOnly = $true
+                    displayName             = $displayName
+                    manualQueueOnly         = $false
+                    validDuration           = 720
+                    scope = @(
+                      @{
+                        refName      = $branch
+                        matchKind    = "Exact"
+                        repositoryId = $repoId
+                      }
+                    )
+                  }
+                } | ConvertTo-Json -Depth 5
+                Invoke-RestMethod -Uri $policyUrl -Method Post -Headers $header -Body $body | Out-Null
+                Write-Host "[+] Build validation on $branchShort for $repoName"
+              } else {
+                Write-Host "[i] Build validation on $branchShort already exists for $repoName"
+              }
+            }
+          }
+        }
+
+        Write-Host "=== Gitflow setup complete ==="
+    env:
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
